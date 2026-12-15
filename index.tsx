@@ -21,11 +21,13 @@ const STATE = {
   currentStep: null, // { story, imagePrompt, choices }
   currentImageUrl: null,
   previousImagePrompt: null, // Track previous image prompt for consistency
-  simulationHistory: [], // [{ story, choiceMade, imageUrl, turn }]
+  simulationHistory: [], // 턴당 1개: [{ turn, story, imageUrl, choiceMade }]
   currentTurn: 0, // Track current turn number
   isLoading: false,
   isInitialLoading: false,
   isImageLoading: false,
+  imageError: null, // 현재 장면 이미지 생성 실패 안내 문구
+  imageBlockedReason: null, // 결제/권한/할당량 오류 시 이번 세션 동안 이미지 생성 중단
   isApiKeySet: false,
   error: null,
   isSimulationEnded: false,
@@ -84,6 +86,75 @@ const ELEMENTS = {
 };
 
 const geminiService = GeminiService.getInstance();
+
+const NO_IMAGE_TEXT = '(이 장면에 연관된 이미지가 없습니다)';
+const IMAGE_BLOCKING_ERRORS = ['billing', 'permission', 'quota', 'invalid_key'];
+let simulationSessionId = 0; // 시작/재시작/키 변경 시 증가 → 늦게 도착한 이미지 무시
+let renderedStep = null;
+let renderedEnded = null;
+let renderedImageUrl = null;
+let lastShownError = null;
+
+function prefersReducedMotion() {
+  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function getUserFacingError(err, fallback: string): string {
+  const message = err instanceof Error ? err.message : '';
+  return /[가-힣]/.test(message) ? message : fallback;
+}
+
+function isInvalidKeyError(err): boolean {
+  return err instanceof Error && err.message.includes("API 키가 유효하지 않습");
+}
+
+function handleInvalidKeyError() {
+  localStorage.removeItem('gemini-api-key');
+  STATE.isApiKeySet = false;
+  STATE.error = "API 키가 유효하지 않거나 만료되었습니다. 새 키를 입력해주세요.";
+}
+
+function resetImageState() {
+  STATE.currentImageUrl = null;
+  STATE.isImageLoading = false;
+  STATE.imageError = null;
+}
+
+// 텍스트와 분리해 백그라운드에서 이미지를 생성하고, 같은 세션의 해당 턴 기록에만 반영합니다.
+async function generateSceneImage(entry, imagePrompt) {
+  resetImageState();
+  if (!imagePrompt) return;
+  if (STATE.imageBlockedReason) {
+    STATE.imageError = STATE.imageBlockedReason;
+    return;
+  }
+  const sessionId = simulationSessionId;
+  const isCurrent = () => sessionId === simulationSessionId && STATE.simulationHistory.includes(entry);
+  const isDisplayed = () => isCurrent() && STATE.simulationHistory[STATE.simulationHistory.length - 1] === entry;
+  STATE.isImageLoading = true;
+  try {
+    const imageUrl = await geminiService.generateImage(imagePrompt, STATE.previousImagePrompt);
+    if (!isCurrent()) return;
+    entry.imageUrl = imageUrl;
+    if (isDisplayed()) {
+      STATE.currentImageUrl = imageUrl;
+      STATE.previousImagePrompt = imagePrompt; // Save for next image
+    }
+  } catch (err) {
+    console.warn("이미지 생성 실패, 텍스트만으로 계속 진행:", err);
+    if (sessionId !== simulationSessionId) return;
+    const message = getUserFacingError(err, "이미지를 만들지 못했어요. 이야기는 계속 진행할 수 있어요.");
+    if (IMAGE_BLOCKING_ERRORS.includes(err?.kind)) {
+      STATE.imageBlockedReason = message;
+    }
+    if (isDisplayed()) STATE.imageError = message;
+  } finally {
+    if (isDisplayed()) {
+      STATE.isImageLoading = false;
+      updateFullUI();
+    }
+  }
+}
 
 function showToastNotification(message: string, duration = 4000) {
   ELEMENTS.downloadNotification.textContent = message;
@@ -160,7 +231,7 @@ function renderLoadingState() {
   // Next step loading spinner
   const showNextStepSpinner = STATE.isLoading && !STATE.isInitialLoading && STATE.currentStep;
   ELEMENTS.nextStepLoadingSpinner.style.display = showNextStepSpinner ? 'flex' : 'none';
-  ELEMENTS.simulationChoicesContainer.style.display = showNextStepSpinner ? 'none' : (STATE.currentStep && STATE.currentStep.choices && STATE.currentStep.choices.length > 0 ? 'block' : 'none');
+  ELEMENTS.simulationChoicesContainer.style.display = showNextStepSpinner ? 'none' : (STATE.currentStep && !STATE.isSimulationEnded && STATE.currentStep.choices && STATE.currentStep.choices.length > 0 ? 'block' : 'none');
 
   // Disable choice buttons and custom input while loading next step
   const choiceButtons = ELEMENTS.simulationChoices.querySelectorAll('button');
@@ -173,6 +244,13 @@ function renderErrorState() {
   if (STATE.error) {
     ELEMENTS.errorMessageArea.style.display = 'block';
     ELEMENTS.errorText.textContent = STATE.error;
+    if (STATE.error !== lastShownError) {
+      lastShownError = STATE.error;
+      requestAnimationFrame(() => ELEMENTS.errorMessageArea.scrollIntoView({
+        block: 'center',
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      }));
+    }
     if (STATE.isInitialLoading) {
         ELEMENTS.initialLoadingOverlay.style.display = 'none';
         if (messageIntervalId) {
@@ -181,6 +259,7 @@ function renderErrorState() {
         }
     }
   } else {
+    lastShownError = null;
     ELEMENTS.errorMessageArea.style.display = 'none';
   }
 }
@@ -188,13 +267,23 @@ function renderErrorState() {
 function renderSimulationDisplay() {
   if (!STATE.currentStep) {
     ELEMENTS.simulationDisplayArea.style.display = 'none';
+    renderedStep = null;
+    renderedEnded = null;
+    renderedImageUrl = null;
     return;
   }
 
+  // 장면이 바뀔 때만 애니메이션/선택지 재생성 (이미지 도착 등으로 인한 재렌더 시 깜빡임 방지)
+  const stepChanged = renderedStep !== STATE.currentStep || renderedEnded !== STATE.isSimulationEnded;
+  renderedStep = STATE.currentStep;
+  renderedEnded = STATE.isSimulationEnded;
+
   ELEMENTS.simulationDisplayArea.style.display = 'block';
-  ELEMENTS.simulationDisplayArea.classList.remove('animate-fadeIn');
-  void ELEMENTS.simulationDisplayArea.offsetWidth;
-  ELEMENTS.simulationDisplayArea.classList.add('animate-fadeIn');
+  if (stepChanged) {
+    ELEMENTS.simulationDisplayArea.classList.remove('animate-fadeIn');
+    void ELEMENTS.simulationDisplayArea.offsetWidth;
+    ELEMENTS.simulationDisplayArea.classList.add('animate-fadeIn');
+  }
 
   // Show turn counter
   if (STATE.currentTurn > 0) {
@@ -208,21 +297,27 @@ function renderSimulationDisplay() {
   ELEMENTS.simulationStoryText.textContent = STATE.currentStep.story;
 
   if (STATE.currentImageUrl && !STATE.isImageLoading) {
-    ELEMENTS.simulationImage.src = STATE.currentImageUrl;
     ELEMENTS.simulationImageContainer.style.display = 'block';
-    ELEMENTS.simulationImage.classList.remove('animate-fadeIn');
-    void ELEMENTS.simulationImage.offsetWidth;
-    ELEMENTS.simulationImage.classList.add('animate-fadeIn');
+    if (renderedImageUrl !== STATE.currentImageUrl) {
+      renderedImageUrl = STATE.currentImageUrl;
+      ELEMENTS.simulationImage.src = STATE.currentImageUrl;
+      ELEMENTS.simulationImage.classList.remove('animate-fadeIn');
+      void ELEMENTS.simulationImage.offsetWidth;
+      ELEMENTS.simulationImage.classList.add('animate-fadeIn');
+    }
     ELEMENTS.noImagePlaceholder.style.display = 'none';
-  } else if (!STATE.currentStep.imagePrompt && !STATE.isImageLoading) {
-    ELEMENTS.simulationImageContainer.style.display = 'none';
-    ELEMENTS.noImagePlaceholder.style.display = 'flex';
   } else if (STATE.isImageLoading) {
     ELEMENTS.simulationImageContainer.style.display = 'none';
     ELEMENTS.noImagePlaceholder.style.display = 'none';
   } else {
     ELEMENTS.simulationImageContainer.style.display = 'none';
+    ELEMENTS.noImagePlaceholder.textContent = STATE.imageError || NO_IMAGE_TEXT;
     ELEMENTS.noImagePlaceholder.style.display = 'flex';
+  }
+
+  if (!stepChanged) {
+    renderLoadingState();
+    return;
   }
 
   ELEMENTS.simulationChoices.innerHTML = '';
@@ -288,7 +383,8 @@ async function handleStartSimulation(event) {
   STATE.isLoading = true;
   STATE.error = null;
   STATE.currentStep = null;
-  STATE.currentImageUrl = null;
+  simulationSessionId++;
+  resetImageState();
   STATE.previousImagePrompt = null; // Reset for new simulation
   STATE.simulationHistory = [];
   STATE.currentTurn = 1;
@@ -305,44 +401,23 @@ async function handleStartSimulation(event) {
       STATE.currentTurn,
       STATE.maxTurns
     );
-    STATE.currentStep = initialStepData;
-    STATE.simulationHistory = [{ 
-      story: initialStepData.story, 
-      choiceMade: "시뮬레이션 시작", 
+    const firstEntry = {
+      turn: STATE.currentTurn,
+      story: initialStepData.story,
       imageUrl: null,
-      turn: STATE.currentTurn 
-    }];
-
-    if (initialStepData.imagePrompt) {
-      STATE.isImageLoading = true;
-      renderSimulationDisplay();  // 이미지 로딩 시작 시 UI 업데이트
-      try {
-        const imageUrl = await geminiService.generateImage(initialStepData.imagePrompt, STATE.previousImagePrompt);
-        STATE.currentImageUrl = imageUrl;
-        STATE.previousImagePrompt = initialStepData.imagePrompt; // Save for next image
-        // Update history with image URL
-        STATE.simulationHistory[0].imageUrl = imageUrl;
-      } catch (err) {
-        console.warn("이미지 생성 실패, 텍스트만으로 계속 진행:", err);
-        STATE.currentImageUrl = null;
-      } finally {
-        STATE.isImageLoading = false;
-        renderSimulationDisplay();  // 이미지 로딩 완료 시 UI 업데이트
-      }
-    }
+      choiceMade: null,
+    };
+    STATE.currentStep = initialStepData;
+    STATE.simulationHistory = [firstEntry];
+    STATE.isSimulationEnded = !initialStepData.choices || initialStepData.choices.length === 0;
+    // 이미지는 기다리지 않고 백그라운드에서 생성 (텍스트와 선택지를 먼저 표시)
+    generateSceneImage(firstEntry, initialStepData.imagePrompt);
   } catch (err) {
     console.error("시뮬레이션 시작 오류:", err);
-    const errorMessage = err instanceof Error ? err.message : '';
-    if (errorMessage.includes("API 키가 유효하지 않습")) {
-      localStorage.removeItem('gemini-api-key');
-      STATE.isApiKeySet = false;
-      STATE.error = "API 키가 유효하지 않거나 만료되었습니다. 새 키를 입력해주세요.";
-    } else if (errorMessage.includes("API 할당량을 초과")) {
-      STATE.error = "API 할당량을 초과했습니다. Gemini API 사용량 및 요금제를 확인해주세요.";
-    } else if (errorMessage.includes("올바른 형식이 아닙니다") || errorMessage.includes("초기화되지 않았습")) {
-      STATE.error = errorMessage;
+    if (isInvalidKeyError(err)) {
+      handleInvalidKeyError();
     } else {
-      STATE.error = "시뮬레이션을 시작하는 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.";
+      STATE.error = getUserFacingError(err, "시뮬레이션을 시작하는 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.");
     }
   } finally {
     STATE.isInitialLoading = false;
@@ -352,26 +427,19 @@ async function handleStartSimulation(event) {
 }
 
 async function handleChoice(choice) {
-  if (!STATE.currentStep) return;
+  if (!STATE.currentStep || STATE.isLoading || STATE.isSimulationEnded) return;
+
+  // 현재 턴 기록(턴당 1개)에 선택만 기록하고, 성공 시에만 다음 턴 기록을 추가합니다.
+  const currentEntry = STATE.simulationHistory[STATE.simulationHistory.length - 1];
+  if (!currentEntry) return;
+  const previousInputText = ELEMENTS.userCustomInput.value;
 
   STATE.isLoading = true;
   STATE.error = null;
-  updateFullUI();
-  
-  // Save current turn to history with image URL
-  const newHistoryEntry = {
-    story: STATE.currentStep.story,
-    choiceMade: choice,
-    imageUrl: STATE.currentImageUrl,
-    turn: STATE.currentTurn
-  };
-  STATE.simulationHistory.push(newHistoryEntry);
-  
-  // Increment turn counter
-  STATE.currentTurn++;
-  
-  // Clear user input
+  currentEntry.choiceMade = choice;
+  STATE.currentTurn = currentEntry.turn + 1;
   ELEMENTS.userCustomInput.value = '';
+  updateFullUI();
 
   try {
     const nextStepData = await geminiService.generateNextSimulationStep(
@@ -382,52 +450,30 @@ async function handleChoice(choice) {
       STATE.currentTurn,
       STATE.maxTurns
     );
+    const nextEntry = {
+      turn: STATE.currentTurn,
+      story: nextStepData.story,
+      imageUrl: null,
+      choiceMade: null,
+    };
+    STATE.simulationHistory.push(nextEntry);
     STATE.currentStep = nextStepData;
-    STATE.currentImageUrl = null; 
-
-    if (nextStepData.imagePrompt) {
-      STATE.isImageLoading = true;
-      renderSimulationDisplay();  // 이미지 로딩 시작 시 UI 업데이트
-      try {
-        const imageUrl = await geminiService.generateImage(nextStepData.imagePrompt, STATE.previousImagePrompt);
-        STATE.currentImageUrl = imageUrl;
-        STATE.previousImagePrompt = nextStepData.imagePrompt; // Save for next image
-      } catch (err) {
-        console.warn("이미지 생성 실패, 텍스트만으로 계속 진행:", err);
-        STATE.currentImageUrl = null;
-      } finally {
-        STATE.isImageLoading = false;
-        renderSimulationDisplay();  
-      }
-    }
-    
-    // Check if simulation ended
-    if (!nextStepData.choices || nextStepData.choices.length === 0) {
-      STATE.isSimulationEnded = true;
-      // Add final turn to history only if it has a story and is different from last entry
-      const lastEntry = STATE.simulationHistory[STATE.simulationHistory.length - 1];
-      if (nextStepData.story && (!lastEntry || lastEntry.story !== nextStepData.story)) {
-        STATE.simulationHistory.push({
-          story: nextStepData.story,
-          choiceMade: null,
-          imageUrl: STATE.currentImageUrl,
-          turn: STATE.currentTurn
-        });
-      }
-    }
+    // 모델이 마무리 지시를 무시해도 최대 턴에 도달하면 종료
+    STATE.isSimulationEnded = !nextStepData.choices || nextStepData.choices.length === 0 || STATE.currentTurn >= STATE.maxTurns;
+    // 이미지는 기다리지 않고 백그라운드에서 생성
+    generateSceneImage(nextEntry, nextStepData.imagePrompt);
   } catch (err) {
     console.error("다음 단계 진행 오류:", err);
-    const errorMessage = err instanceof Error ? err.message : '';
-    if (errorMessage.includes("API 키가 유효하지 않습")) {
-      localStorage.removeItem('gemini-api-key');
-      STATE.isApiKeySet = false;
-      STATE.error = "API 키가 유효하지 않거나 만료되었습니다. 새 키를 입력해주세요.";
-    } else if (errorMessage.includes("API 할당량을 초과")) {
-      STATE.error = "API 할당량을 초과했습니다. Gemini API 사용량 및 요금제를 확인해주세요.";
-    } else if (errorMessage.includes("올바른 형식이 아닙니다") || errorMessage.includes("초기화되지 않았습")) {
-      STATE.error = errorMessage;
+    // 실패 시 턴/선택/입력값을 되돌려 재시도가 같은 턴으로 진행되도록 함
+    STATE.currentTurn = currentEntry.turn;
+    currentEntry.choiceMade = null;
+    if (!ELEMENTS.userCustomInput.value) {
+      ELEMENTS.userCustomInput.value = previousInputText;
+    }
+    if (isInvalidKeyError(err)) {
+      handleInvalidKeyError();
     } else {
-      STATE.error = "다음 단계를 불러오는 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.";
+      STATE.error = getUserFacingError(err, "다음 단계를 불러오는 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.");
     }
   } finally {
     STATE.isLoading = false;
@@ -455,6 +501,7 @@ async function handleSaveApiKey(event) {
     geminiService.init(apiKey);
     localStorage.setItem('gemini-api-key', apiKey);
     STATE.isApiKeySet = true;
+    STATE.imageBlockedReason = null; // 새 키에서는 이미지 생성을 다시 시도
     STATE.error = null;
     ELEMENTS.startSimulationButton.textContent = '시뮬레이션 시작하기 ✨';
   } catch (e) {
@@ -472,7 +519,9 @@ async function handleChangeApiKey(event) {
       localStorage.removeItem('gemini-api-key');
       STATE.isApiKeySet = false;
       STATE.currentStep = null;
-      STATE.currentImageUrl = null;
+      simulationSessionId++;
+      resetImageState();
+      STATE.imageBlockedReason = null;
       STATE.previousImagePrompt = null;
       STATE.simulationHistory = [];
       STATE.currentTurn = 0;
@@ -534,36 +583,9 @@ function handleDownloadStory() {
     return;
   }
   
-  // Build complete history including current step if simulation ended
-  let completeHistory = [...STATE.simulationHistory];
-  
-  // If simulation ended and current step exists, make sure it's in history
-  if (STATE.isSimulationEnded && STATE.currentStep && STATE.currentStep.story) {
-    const lastEntry = completeHistory[completeHistory.length - 1];
-    // Add current step if it's not already the last entry
-    if (!lastEntry || lastEntry.story !== STATE.currentStep.story) {
-      completeHistory.push({
-        story: STATE.currentStep.story,
-        choiceMade: null,
-        imageUrl: STATE.currentImageUrl,
-        turn: STATE.currentTurn
-      });
-    }
-  }
-  
-  // Filter out duplicate entries based on turn number AND story content
-  const uniqueHistory = [];
-  const seenEntries = new Set();
-  
-  completeHistory.forEach((entry, index) => {
-    // Create unique key using turn number and first 100 chars of story
-    const uniqueKey = `${entry.turn || (index + 1)}_${entry.story.substring(0, 100)}`;
-    if (!seenEntries.has(uniqueKey)) {
-      seenEntries.add(uniqueKey);
-      uniqueHistory.push(entry);
-    }
-  });
-  
+  // 기록은 턴당 1개(turn, story, imageUrl, choiceMade)이므로 그대로 사용합니다.
+  const uniqueHistory = STATE.simulationHistory.filter(entry => entry && entry.story);
+
   let htmlContent = `
 <!DOCTYPE html>
 <html lang="ko">
@@ -657,7 +679,8 @@ async function handleRestartSimulation() {
   const confirmRestart = await showCustomConfirm("처음부터 다시 시작하시겠습니까? 현재 진행 중인 시뮬레이션은 저장되지 않습니다.");
   if (confirmRestart) {
     STATE.currentStep = null;
-    STATE.currentImageUrl = null;
+    simulationSessionId++;
+    resetImageState();
     STATE.previousImagePrompt = null; // Reset for new simulation
     STATE.simulationHistory = [];
     STATE.currentTurn = 0;
