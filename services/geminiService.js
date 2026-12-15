@@ -3,6 +3,55 @@ import { GoogleGenAI } from "@google/genai";
 import { GEMINI_TEXT_MODEL_NAME, GEMINI_IMAGE_MODEL_NAME } from '../constants.js';
 // Types are now in types.js as comments, not directly usable for type checking in JS
 
+const BAD_FORMAT_MESSAGE = '모델 응답이 올바른 형식이 아닙니다. 다시 시도해주세요.';
+
+// API 오류를 종류별로 분류합니다. (원본 오류 문자열은 사용자에게 보여주지 않습니다)
+function classifyApiError(error) {
+  const msg = error instanceof Error ? error.message : String(error);
+  const codeMatch = msg.match(/"code"\s*:\s*(\d{3})/) || msg.match(/got status:\s*(\d{3})/);
+  const status = typeof error?.status === 'number' ? error.status : (codeMatch ? Number(codeMatch[1]) : 0);
+  if (msg.includes('API key not valid') || msg.includes('API_KEY_INVALID')) return 'invalid_key';
+  if (/Failed to fetch|NetworkError|Load failed|fetch failed/i.test(msg)) return 'network';
+  if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) return 'quota';
+  if (status === 403 || msg.includes('PERMISSION_DENIED')) return 'permission';
+  if (/billed users|billing/i.test(msg)) return 'billing';
+  if (status === 404 || msg.includes('NOT_FOUND') || msg.includes('deprecated')) return 'not_found';
+  if (status === 503 || status === 500 || msg.includes('UNAVAILABLE') || /overloaded/i.test(msg)) return 'overloaded';
+  if (msg.includes('SAFETY')) return 'safety';
+  return 'unknown';
+}
+
+function textErrorMessage(kind, fallback) {
+  switch (kind) {
+    case 'invalid_key': return "API 키가 유효하지 않습니다. 설정을 확인해주세요.";
+    case 'quota': return "API 할당량을 초과했습니다. Gemini API 사용량 및 요금제를 확인해주세요.";
+    case 'not_found': return `AI 모델(${GEMINI_TEXT_MODEL_NAME})을 사용할 수 없습니다. 이 API 키로 사용할 수 있는 모델인지 확인하거나 잠시 후 다시 시도해주세요.`;
+    case 'overloaded': return "지금 AI 서버에 요청이 많아 응답하지 못했어요. 잠시 후 다시 시도해주세요.";
+    case 'permission': return "이 API 키에는 Gemini API 사용 권한이 없습니다. Google AI Studio에서 키와 프로젝트 설정을 확인해주세요.";
+    case 'billing': return "이 API 키로는 요청한 기능을 사용할 수 없습니다. 결제(요금제) 설정을 확인해주세요.";
+    case 'network': return "네트워크에 연결할 수 없습니다. 인터넷 연결을 확인한 뒤 다시 시도해주세요.";
+    default: return fallback;
+  }
+}
+
+function imageErrorMessage(kind) {
+  switch (kind) {
+    case 'billing': return "이미지를 만들지 못했어요. Imagen은 결제가 등록된 API 키가 필요할 수 있어요.";
+    case 'permission': return "이미지를 만들지 못했어요. 이 API 키에는 Imagen 사용 권한이 없을 수 있어요.";
+    case 'quota': return "이미지를 만들지 못했어요. 이미지 생성 할당량을 초과했어요.";
+    case 'invalid_key': return "이미지를 만들지 못했어요. API 키가 유효하지 않습니다.";
+    case 'safety': return "이미지 생성 요청이 안전 기준에 맞지 않아 거부되었어요.";
+    case 'network': return "이미지를 만들지 못했어요. 네트워크 연결을 확인해주세요.";
+    default: return "이미지를 만들지 못했어요. 이야기는 계속 진행할 수 있어요.";
+  }
+}
+
+function kindError(message, kind) {
+  const err = new Error(message);
+  err.kind = kind;
+  return err;
+}
+
 export class GeminiService {
   static instance;
   ai = null;
@@ -36,7 +85,7 @@ export class GeminiService {
       return JSON.parse(jsonStr); // as GeminiResponseJson
     } catch (e) {
       console.error("JSON 파싱 실패:", e);
-      throw new Error('모델 응답이 올바른 형식이 아닙니다. 다시 시도해주세요.');
+      throw kindError(BAD_FORMAT_MESSAGE, 'bad_format');
     }
   }
   
@@ -102,19 +151,9 @@ export class GeminiService {
       }; // as SimulationState
     } catch (error) {
       console.error("Gemini API 초기 단계 생성 오류:", error);
-      if (error instanceof Error && error.message.includes("API key not valid")) {
-        throw new Error("API 키가 유효하지 않습니다. 설정을 확인해주세요.");
-      }
-      if (error instanceof Error && error.message.includes("RESOURCE_EXHAUSTED")) {
-        throw new Error("API 할당량을 초과했습니다. Gemini API 사용량 및 요금제를 확인해주세요.");
-      }
-      if (error instanceof Error && error.message === '모델 응답이 올바른 형식이 아닙니다. 다시 시도해주세요.') {
-        throw error;
-      }
-      if (error instanceof Error && (error.message.includes("404") || error.message.includes("not found") || error.message.includes("deprecated"))) {
-        throw new Error("AI 모델을 찾을 수 없습니다. 잠시 후 다시 시도해주세요.");
-      }
-      throw new Error("시뮬레이션 생성에 실패했습니다. 잠시 후 다시 시도해주세요.");
+      if (error?.kind === 'bad_format') throw error;
+      const kind = classifyApiError(error);
+      throw kindError(textErrorMessage(kind, "시뮬레이션 생성에 실패했습니다. 잠시 후 다시 시도해주세요."), kind);
     }
   }
 
@@ -184,19 +223,9 @@ export class GeminiService {
       }; // as SimulationState
     } catch (error) {
       console.error("Gemini API 다음 단계 생성 오류:", error);
-      if (error instanceof Error && error.message.includes("API key not valid")) {
-        throw new Error("API 키가 유효하지 않습니다. 설정을 확인해주세요.");
-      }
-      if (error instanceof Error && error.message.includes("RESOURCE_EXHAUSTED")) {
-        throw new Error("API 할당량을 초과했습니다. Gemini API 사용량 및 요금제를 확인해주세요.");
-      }
-      if (error instanceof Error && error.message === '모델 응답이 올바른 형식이 아닙니다. 다시 시도해주세요.') {
-        throw error;
-      }
-      if (error instanceof Error && (error.message.includes("404") || error.message.includes("not found") || error.message.includes("deprecated"))) {
-        throw new Error("AI 모델을 찾을 수 없습니다. 잠시 후 다시 시도해주세요.");
-      }
-      throw new Error("다음 단계 생성에 실패했습니다. 잠시 후 다시 시도해주세요.");
+      if (error?.kind === 'bad_format') throw error;
+      const kind = classifyApiError(error);
+      throw kindError(textErrorMessage(kind, "다음 단계 생성에 실패했습니다. 잠시 후 다시 시도해주세요."), kind);
     }
   }
 
@@ -262,17 +291,8 @@ ${consistencyInstruction}
       throw new Error("이미지 생성 결과가 비어있습니다.");
     } catch (error) {
       console.error("Gemini 이미지 생성 오류:", error);
-      const errStr = error instanceof Error ? error.message : String(error);
-      if (errStr.includes("RESOURCE_EXHAUSTED")) {
-        throw new Error("이미지 생성 API 할당량을 초과했습니다.");
-      }
-      if (errStr.includes("API key not valid")) {
-        throw new Error("API 키가 유효하지 않습니다.");
-      }
-      if (errStr.includes("SAFETY")) {
-        throw new Error("이미지 생성 요청이 안전 기준에 맞지 않아 거부되었습니다.");
-      }
-      throw new Error("이미지 생성에 실패했습니다. 잠시 후 다시 시도해주세요.");
+      const kind = classifyApiError(error);
+      throw kindError(imageErrorMessage(kind), kind);
     }
   }
 }
